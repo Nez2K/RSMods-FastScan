@@ -1,0 +1,118 @@
+name: RockSniffer 0.7.0 - release baseline audit
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Retrieve release target and pinned dependencies
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p diagnostics
+          rev=1a8a1ad37d95b8f036666ad1d8103b6d452bedf4
+          old=cca2e956da712db7864b85642667cec68d707531
+          printf 'Release target: %s\nPreviously built tag commit: %s\n' "$rev" "$old" > diagnostics/revisions.txt
+          git -c core.autocrlf=false clone --no-checkout https://github.com/kokolihapihvi/RockSniffer.git source 2>&1 | tee diagnostics/clone.log
+          git -C source remote -v >> diagnostics/revisions.txt
+          git -C source symbolic-ref refs/remotes/origin/HEAD >> diagnostics/revisions.txt
+          git -C source show-ref --tags >> diagnostics/revisions.txt
+          git -C source log --all --since=2026-08-01 --format='%H %aI %s' --max-count=300 > diagnostics/recent-history.txt
+          if ! git -C source cat-file -e "$rev^{commit}" 2>/dev/null; then
+            git -C source fetch origin "$rev" 2>&1 | tee diagnostics/fetch-target.log
+          fi
+          git -C source checkout --detach "$rev" 2>&1 | tee diagnostics/checkout.log
+          test "$(git -C source rev-parse HEAD)" = "$rev"
+          git -C source show --no-patch --format=fuller HEAD >> diagnostics/revisions.txt
+          git -C source diff --stat "$old" "$rev" > diagnostics/tag-to-target-stat.txt || true
+          git -C source diff "$old" "$rev" -- .gitmodules RockSnifferLib Rocksmith2014PsarcLib .github/workflows > diagnostics/tag-to-target-submodules.diff || true
+          cp source/.gitmodules diagnostics/gitmodules.txt
+          git -C source submodule sync --recursive
+          git -C source -c core.autocrlf=false submodule update --init --recursive 2>&1 | tee diagnostics/submodule.log
+          git -C source submodule status --recursive > diagnostics/submodules.txt
+          git -C source status --porcelain > diagnostics/source-status-before.txt
+          test ! -s diagnostics/source-status-before.txt
+          tar --exclude='.git' -czf diagnostics/release-target-source.tar.gz source
+          python3 - <<'PY'
+          import pathlib, os, re
+          root = pathlib.Path('source')
+          groups = {name: list((root/name).rglob('*.cs')) for name in ('RockSniffer', 'RockSnifferLib')}
+          checks = [('library enum converter', 'RockSnifferLib', 'StringEnumConverter'),
+                    ('API state enum converter', 'RockSniffer', 'StringEnumConverter'),
+                    ('paused song state', 'RockSnifferLib', 'SONG_PAUSED'),
+                    ('pause pointer', 'RockSnifferLib', 'GetPauseMenuModePointer'),
+                    ('pause overlay state', 'RockSnifferLib', 'TopOverlay'),
+                    ('playthrough history', 'RockSniffer', 'PlaythroughHistory')]
+          report=[]
+          passed=True
+          for label, group, needle in checks:
+              hits=[str(p.relative_to(root)) for p in groups[group] if needle in p.read_text(encoding='utf-8-sig',errors='replace')]
+              report.append(f'{label}: {"FOUND" if hits else "MISSING"} | {", ".join(hits)}')
+              passed &= bool(hits)
+          project=root/'RockSniffer/RockSniffer.csproj'
+          is_net10='<TargetFramework>net10.0</TargetFramework>' in project.read_text(encoding='utf-8-sig')
+          report.append(f'Original .NET 10 target: {is_net10}')
+          passed &= is_net10
+          report.append('These source markers are necessary screening checks, not proof of matching behavior.')
+          text='\n'.join(report)+'\n'
+          pathlib.Path('diagnostics/source-feature-check.txt').write_text(text)
+          print(text)
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write(f'candidate={str(passed).lower()}\n')
+          PY
+      - uses: actions/setup-dotnet@v4
+        if: steps.source.outputs.candidate == 'true'
+        with:
+          dotnet-version: 10.0.x
+      - name: Compile untouched baseline using original publish options
+        if: steps.source.outputs.candidate == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd source
+          dotnet --info > ../diagnostics/dotnet-info.txt
+          dotnet restore 2>&1 | tee ../diagnostics/restore.log
+          dotnet build --configuration Release --no-restore 2>&1 | tee ../diagnostics/build.log
+          dotnet publish RockSniffer -c Release -o ../publish --runtime win-x64 --framework=net10.0 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true 2>&1 | tee ../diagnostics/publish.log
+          git status --porcelain --untracked-files=no > ../diagnostics/source-status-after.txt
+          test ! -s ../diagnostics/source-status-after.txt
+          cd ..
+          mkdir -p diagnostics/baseline-assemblies
+          python3 - <<'PY'
+          import hashlib, pathlib, shutil
+          expected={
+            'RockSniffer.dll':'4ad7e5322d1cac58724abdafaa85b6a14f1e6b3d1d876a53c1eb43fe631b5d93',
+            'RockSnifferLib.dll':'19f127295b8c3d530933136c0402bdbd620ee09efd7db7e1f7a78a7801f39f63',
+            'Rocksmith2014PsarcLib.dll':'4b6e2dc00dd117a9ef5502618cb6e3b50ca46ec8eb29d11b04feda2ed93a9422',
+          }
+          out=pathlib.Path('diagnostics/baseline-assemblies')
+          report=[]
+          base=pathlib.Path('source/RockSniffer/bin/Release/net10.0/win-x64')
+          for name, reference in expected.items():
+              path=base/name
+              if not path.is_file():
+                  report.append(f'{name}: not found in expected runtime build directory')
+                  continue
+              digest=hashlib.sha256(path.read_bytes()).hexdigest()
+              shutil.copy2(path,out/name)
+              report.append(f'{name}: {path.stat().st_size} bytes\n  SHA256: {digest}\n  Original: {reference}\n  Exact match: {digest==reference}')
+          exe=pathlib.Path('publish/RockSniffer.exe')
+          if exe.is_file():
+              digest=hashlib.sha256(exe.read_bytes()).hexdigest()
+              original='4e7850b24eaa5401bce8f2c911051810eda28b9feded35b70ca4ad431f91fa4b'
+              report.append(f'Published exe: {exe.stat().st_size} bytes\n  SHA256: {digest}\n  Original: {original}\n  Exact match: {digest==original}')
+          report.append('A nonmatching hash may reflect SDK, build path or packaging differences. Further comparison is required before any patch.')
+          text='\n'.join(report)+'\n'
+          pathlib.Path('diagnostics/baseline-comparison.txt').write_text(text)
+          print(text)
+          PY
+      - name: Upload audit only (no replacement executable)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: RockSniffer-release-baseline-audit
+          path: diagnostics/
+          if-no-files-found: error
