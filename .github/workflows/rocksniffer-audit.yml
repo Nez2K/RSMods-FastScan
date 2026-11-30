@@ -1,0 +1,94 @@
+name: RockSniffer artwork-only - source audit
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Export candidate source and release provenance (no build)
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, io, json, os, pathlib, re, subprocess, tarfile, urllib.request, zipfile
+          out = pathlib.Path('output').resolve()
+          out.mkdir(exist_ok=True)
+          expected = '4e7850b24eaa5401bce8f2c911051810eda28b9feded35b70ca4ad431f91fa4b'
+          report = ['Expected original RockSniffer.exe SHA256: ' + expected,
+                    'Source audit only. No source modifications, compilation or execution of RockSniffer.']
+          def git(*args, cwd=None):
+              return subprocess.check_output(['git', *args], cwd=cwd, text=True, stderr=subprocess.STDOUT).strip()
+          def fetch(url):
+              req = urllib.request.Request(url, headers={'User-Agent':'RockSniffer-source-audit','Accept':'application/vnd.github+json'})
+              with urllib.request.urlopen(req, timeout=90) as r:
+                  return r.read()
+          def archive_filter(info):
+              return None if '.git' in pathlib.PurePosixPath(info.name).parts else info
+          for repo in ['kokolihapihvi/RockSniffer', 'Jamesllllllllll/RockSniffer']:
+              name = repo.split('/')[0]
+              target = pathlib.Path('sources') / name
+              target.parent.mkdir(exist_ok=True)
+              report.append('\nRepository: ' + repo)
+              try:
+                  git('clone','--no-checkout','https://github.com/'+repo+'.git',str(target))
+                  tags = git('tag','--list',cwd=target).splitlines()
+                  (out/(name+'-tags.txt')).write_text('\n'.join(tags)+'\n')
+                  default = git('symbolic-ref','refs/remotes/origin/HEAD',cwd=target)
+                  candidates = [t for t in tags if re.fullmatch(r'v?0\.7\.0',t,re.I)]
+                  if not candidates:
+                      candidates = [default]
+                      report.append('No exact 0.7.0 tag; exporting default branch as an unverified candidate only.')
+                  for ref in candidates:
+                      rev = git('rev-parse',ref+'^{commit}',cwd=target)
+                      git('checkout','--detach',rev,cwd=target)
+                      report.append('Ref: '+ref+' commit: '+rev)
+                      try:
+                          git('submodule','sync','--recursive',cwd=target)
+                          git('submodule','update','--init','--recursive',cwd=target)
+                          report.append('Submodules:\n'+git('submodule','status','--recursive',cwd=target))
+                      except subprocess.CalledProcessError as e:
+                          report.append('Submodule export incomplete: '+e.output)
+                      report.append('Source status: '+repr(git('status','--porcelain',cwd=target)))
+                      with tarfile.open(out/(name+'-'+rev[:12]+'-source.tar.gz'),'w:gz') as tar:
+                          tar.add(target,arcname='source',filter=archive_filter)
+                  try:
+                      releases = json.loads(fetch('https://api.github.com/repos/'+repo+'/releases?per_page=100'))
+                      (out/(name+'-releases.json')).write_text(json.dumps(releases,indent=2))
+                      for release in releases:
+                          if not re.fullmatch(r'v?0\.7\.0',release.get('tag_name',''),re.I):
+                              continue
+                          for asset in release.get('assets',[]):
+                              an = asset['name']
+                              report.append('0.7.0 asset: '+an+' '+str(asset.get('size'))+' bytes')
+                              if asset.get('size',0)>100*1024*1024 or not an.lower().endswith(('.zip','.exe')):
+                                  continue
+                              try:
+                                  data = fetch(asset['browser_download_url'])
+                                  items = [(an,data)] if an.lower().endswith('.exe') else []
+                                  if an.lower().endswith('.zip'):
+                                      with zipfile.ZipFile(io.BytesIO(data)) as z:
+                                          for entry in z.infolist():
+                                              if pathlib.PurePosixPath(entry.filename).name.lower()=='rocksniffer.exe' and entry.file_size<=100*1024*1024:
+                                                  items.append((entry.filename,z.read(entry)))
+                                  for path, binary in items:
+                                      digest = hashlib.sha256(binary).hexdigest()
+                                      report.append(f'  {path}: {digest} exact_binary_match={digest==expected}')
+                              except Exception as e:
+                                  report.append('  Asset inspection failed: '+str(e))
+                  except Exception as e:
+                      report.append('Release metadata unavailable: '+str(e))
+              except Exception as e:
+                  report.append('Repository export failed: '+str(e))
+              finally:
+                  (out/'audit.txt').write_text('\n'.join(report)+'\n')
+          print('\n'.join(report))
+          PY
+      - name: Upload source audit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: RockSniffer-source-audit
+          path: output/
+          if-no-files-found: error
