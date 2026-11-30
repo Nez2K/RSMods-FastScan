@@ -1,0 +1,83 @@
+name: Build RSMods Fast Scan
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Fetch and verify source
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force output | Out-Null
+          git clone --no-checkout https://github.com/Lovrom8/RSMods.git source
+          if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
+          git -C source checkout --detach bc2856b
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned checkout failed' }
+          $revision = (git -C source rev-parse HEAD).Trim()
+          "Source: $revision" | Tee-Object -FilePath output/build-info.txt
+          if (!$revision.StartsWith('bc2856b')) { throw 'Unexpected revision' }
+          git -C source rev-parse --verify '77ef54ff^{commit}'
+          if ($LASTEXITCODE -ne 0) { throw 'Original revision 77ef54ff not found in upstream history. Locate original metronome source before continuing.' }
+          git -C source merge-base --is-ancestor 77ef54ff HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Original revision is not an ancestor of this build. A source merge/backport is required.' }
+          if (!(Test-Path source/DLL/Mods/EnumerationDrain.cpp)) { throw 'Fast Scan source missing' }
+          $matches = @(git -C source grep -l MetronomeMod -- DLL)
+          $matches | Tee-Object -FilePath output/metronome-source.txt
+          if ($LASTEXITCODE -ne 0 -or !$matches) { throw 'MetronomeMod source not found. Do not replace original DLL.' }
+          $project = Get-Content source/DLL/DLL.vcxproj -Raw
+          if ($project -notmatch '(?i)Metronome[^"<>]*\.cpp' -or $project -notmatch 'EnumerationDrain\.cpp') { throw 'Required feature sources not listed in DLL project; inspect project before proceeding.' }
+          git -C source submodule update --init --recursive
+          if ($LASTEXITCODE -ne 0) { throw 'Submodule checkout failed' }
+      - name: Compile Release Win32
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = (Resolve-Path source).Path
+          $out = (Resolve-Path output).Path
+          $proj = Join-Path $src 'DLL/DLL.vcxproj'
+          $env:GitCommitHashFull = (git -C $src rev-parse HEAD).Trim()
+          $env:GitCommitHash = $env:GitCommitHashFull.Substring(0,8)
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $msbuild = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1
+          if (!$msbuild) { throw 'MSBuild C++ toolchain not found' }
+          [xml]$xml = Get-Content $proj -Raw
+          foreach ($node in @($xml.SelectNodes("//*[local-name()='PostBuildEvent']"))) { [void]$node.ParentNode.RemoveChild($node) }
+          $xml.Save($proj)
+          $solutionDir = ($src -replace '\\','/') + '/'
+          $outputDir = ($out -replace '\\','/') + '/'
+          & $msbuild $proj /t:Build /m '/p:Configuration=Release' '/p:Platform=Win32' "/p:SolutionDir=$solutionDir" "/p:OutDir=$outputDir" '/p:PostBuildEventUseInBuild=false' '/p:PostBuildEvent=' /fl "/flp:logfile=$out/build.log;verbosity=normal"
+          if ($LASTEXITCODE -ne 0) { throw 'Compilation failed; see build.log' }
+          $dll = Join-Path $out 'xinput1_3.dll'
+          if (!(Test-Path $dll)) { throw 'Expected DLL not found' }
+          $bytes = [IO.File]::ReadAllBytes($dll)
+          if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4d -or $bytes[1] -ne 0x5a) { throw 'Not a PE file' }
+          $pe = [BitConverter]::ToInt32($bytes,60)
+          if ($pe -lt 0 -or ($pe + 24) -gt $bytes.Length -or [BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,$pe+4) -ne 0x14c -or (([BitConverter]::ToUInt16($bytes,$pe+22) -band 0x2000) -eq 0)) { throw 'Not a 32-bit DLL' }
+          $strings = [Text.Encoding]::ASCII.GetString($bytes)
+          if (!$strings.Contains('MetronomeMod') -or !$strings.Contains('FastEnumeration')) { throw 'Expected feature markers not found in compiled DLL; inspect before testing' }
+          "SHA256: $((Get-FileHash $dll -Algorithm SHA256).Hash)" | Add-Content output/build-info.txt
+          'Release Win32; source and feature-marker checks passed; NOT runtime-tested.' | Add-Content output/build-info.txt
+          New-Item -ItemType Directory -Force validated | Out-Null
+          Copy-Item $dll validated/
+          Copy-Item output/build-info.txt validated/
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: RSMods-build-diagnostics
+          path: |
+            output/*.txt
+            output/*.log
+          if-no-files-found: warn
+      - name: Upload replacement DLL
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: RSMods-FastScan-Win32
+          path: validated/
+          if-no-files-found: error
