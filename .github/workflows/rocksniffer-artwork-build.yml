@@ -1,0 +1,197 @@
+name: RockSniffer 0.7.0 - artwork only
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Fetch verified upstream revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -c core.autocrlf=false clone --no-checkout https://github.com/kokolihapihvi/RockSniffer.git source
+          git -C source -c core.autocrlf=false checkout --detach cca2e956da712db7864b85642667cec68d707531
+          git -C source -c core.autocrlf=false submodule update --init --recursive
+          mkdir -p diagnostics
+          git -C source rev-parse HEAD > diagnostics/revision.txt
+          git -C source submodule status --recursive > diagnostics/submodules.txt
+      - name: Apply exact artwork-only edits and verify allowlist
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PYTHON'
+          import pathlib, hashlib, json, subprocess
+          root = pathlib.Path('source')
+          entries = json.loads('[{"path": "RockSnifferLib/RSHelpers/PSARCUtil.cs", "before": "e5b023b66210e368576361456bb7f549d26955cc378ab8911d9e8c0f208dac89", "after": "669285770bd08eb07e460ee17a7df307d2d4107ffea2bef5f3b25ca8798d4d4c", "edits": [["                            if (details.albumArt == null)\\n                            {\\n                                try\\n                                {\\n                                    details.albumArt = loader.ExtractAlbumArt(arrangement).Bitmap;\\n                                }\\n                                catch (Exception e)\\n                                {\\n                                    Logger.LogError(\\"Warning: couldn\'t extract album art for {0}\\", arrangement.SongName);\\n#if DEBUG\\n                                    Logger.LogException(e);\\n#endif\\n\\n                                    details.albumArt = new Bitmap(1, 1);\\n                                }\\n                            }\\n", "                            // Artwork is intentionally omitted in the RS Descriptor build.\\n"]]}, {"path": "RockSnifferLib/Cache/SQLiteCache.cs", "before": "62c97c88d1c7ccd85650288a4075f06b2c99e717482e5821a17a6ab62bb9056d", "after": "402d8bd4b2cb483319cf664287e99f0eb2c70e340ad96e3409fee32f1cde3cd5", "edits": [["                    cmd.Parameters[\\"@album_art\\"].Value = null;\\n", "                    cmd.Parameters[\\"@album_art\\"].Value = DBNull.Value;\\n"], ["\\n                    if (sd.albumArt != null)\\n                    {\\n                        using (var ms = new MemoryStream())\\n                        {\\n                            sd.albumArt.Save(ms, ImageFormat.Png);\\n\\n                            cmd.Parameters[\\"@album_art\\"].Value = ms.ToArray();\\n                        }\\n                    }\\n", ""], ["                        try\\n                        {\\n                            var blob = ReadField<byte[]>(reader, \\"album_art\\");\\n\\n                            using (var ms = new MemoryStream(blob))\\n                            {\\n                                sd.albumArt = Image.FromStream(ms);\\n                            }\\n                        }\\n                        catch\\n                        {\\n\\n                        }\\n", "                        // Keep albumArt null, including when reading an older cache.\\n"]]}]')
+          def git(*args, cwd=root):
+              return subprocess.check_output(['git', *args], cwd=cwd, text=True).strip()
+          assert git('rev-parse','HEAD') == 'cca2e956da712db7864b85642667cec68d707531'
+          assert git('rev-parse','HEAD',cwd=root/'RockSnifferLib') == '8844457e3399fb41c14894b858a263d0c0d58397'
+          assert git('rev-parse','HEAD',cwd=root/'Rocksmith2014PsarcLib') == 'bf741a7a506b72f308df781e4098ba446392511d'
+          assert not git('status','--porcelain')
+          report = []
+          for entry in entries:
+              p = root / entry['path']
+              data = p.read_bytes()
+              bom = data.startswith(b'\xef\xbb\xbf')
+              raw = data.decode('utf-8-sig')
+              crlf = '\r\n' in raw
+              if crlf and '\n' in raw.replace('\r\n',''):
+                  raise RuntimeError('Mixed line endings: '+str(p))
+              original = raw.replace('\r\n','\n')
+              digest = lambda s: hashlib.sha256(s.encode('utf-8')).hexdigest()
+              assert digest(original) == entry['before'], str(p)
+              modified = original
+              for old, new in entry['edits']:
+                  assert modified.count(old) == 1, str(p)
+                  modified = modified.replace(old,new,1)
+              assert digest(modified) == entry['after'], str(p)
+              p.write_bytes((b'\xef\xbb\xbf' if bom else b'') + (modified.replace('\n','\r\n') if crlf else modified).encode('utf-8'))
+              report.append(entry['path']+'\nBefore: '+entry['before']+'\nAfter:  '+entry['after'])
+          expected = sorted(['RSHelpers/PSARCUtil.cs','Cache/SQLiteCache.cs'])
+          assert sorted(git('diff','--name-only',cwd=root/'RockSnifferLib').splitlines()) == expected
+          assert sorted(x.strip() for x in git('status','--porcelain',cwd=root/'RockSnifferLib').splitlines()) == sorted(['M '+p for p in expected])
+          assert not git('status','--porcelain',cwd=root/'Rocksmith2014PsarcLib')
+          assert git('diff','--name-only') == 'RockSnifferLib'
+          assert git('status','--porcelain').lower() == 'm rocksnifferlib'
+          pathlib.Path('diagnostics').mkdir(exist_ok=True)
+          pathlib.Path('diagnostics/source-verification.txt').write_text('\n\n'.join(report)+'\n')
+          pathlib.Path('diagnostics/artwork-only.diff').write_bytes(subprocess.check_output(['git','diff','--no-ext-diff'],cwd=root/'RockSnifferLib'))
+          print('Verified exact source revisions and two-file artwork-only patch.')
+          PYTHON
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Build upstream project using original publish options
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Push-Location source
+          dotnet --info | Out-File ../diagnostics/dotnet-info.txt
+          dotnet restore 2>&1 | Tee-Object ../diagnostics/restore.log
+          dotnet build --configuration Release --no-restore 2>&1 | Tee-Object ../diagnostics/build.log
+          dotnet publish RockSniffer -c Release -o ../publish --runtime win-x64 --framework=net10.0 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true 2>&1 | Tee-Object ../diagnostics/publish.log
+          Pop-Location
+      - name: Prepare isolated cache compatibility smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p smoke smoke-data
+          cat > smoke/Smoke.csproj <<'PROJECT'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net10.0</TargetFramework>
+              <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+            </PropertyGroup>
+            <ItemGroup>
+              <ProjectReference Include="../source/RockSnifferLib/RockSnifferLib.csproj" />
+            </ItemGroup>
+          </Project>
+          PROJECT
+          cat > smoke/Program.cs <<'CSHARP'
+          using System;
+          using System.Collections.Generic;
+          using System.Data.SQLite;
+          using System.Drawing;
+          using System.Drawing.Imaging;
+          using System.IO;
+          using Newtonsoft.Json;
+          using Newtonsoft.Json.Linq;
+          using RockSnifferLib.Cache;
+          using RockSnifferLib.Sniffing;
+
+          static void Require(bool condition, string message)
+          {
+              if (!condition) throw new Exception(message);
+              Console.WriteLine("PASS: " + message);
+          }
+
+          // Isolated synthetic database: no user data and no game process.
+          var cache = new SQLiteCache();
+          using var artwork = new Bitmap(2, 2);
+          var song = new SongDetails {
+              songID = "test-song", songName = "Test Song", artistName = "Test Artist",
+              albumName = "Test Album", albumYear = 2026, songLength = 42,
+              psarcFileHash = "test-hash", albumArt = artwork,
+              toolkit = new ToolkitDetails { version = "1", author = "test", package_version = "1", comment = "test" },
+              arrangements = new List<ArrangementDetails> { new ArrangementDetails { name = "Lead", arrangementID = "TESTARR", type = "Lead" } },
+              vocals = new List<SongDetails.VocalDetails> { new SongDetails.VocalDetails { Time = 1, Note = 60, Length = 1, Lyric = "test" } }
+          };
+          cache.Add("test.psarc", new Dictionary<string, SongDetails> { [song.songID] = song });
+          Require(cache.Contains("test.psarc", "test-hash"), "Cache lookup by path and hash");
+          Require(!cache.Contains("test.psarc", "different-hash"), "Changed hash misses cache");
+          using var connection = new SQLiteConnection("Data Source=cache.sqlite;");
+          connection.Open();
+          using var cmd = connection.CreateCommand();
+          cmd.CommandText = "SELECT album_art IS NULL FROM songs WHERE songid='test-song'";
+          Require(Convert.ToInt64(cmd.ExecuteScalar()) == 1, "New cache record stores SQL NULL even if artwork supplied");
+          void CheckSong(SongDetails result)
+          {
+              Require(result != null && result.albumArt == null, "Cache returns no artwork");
+              Require(result.songID == song.songID && result.songName == song.songName && result.artistName == song.artistName && result.albumName == song.albumName && result.albumYear == song.albumYear && result.songLength == song.songLength && result.psarcFileHash == song.psarcFileHash, "Song metadata preserved");
+              Require(result.arrangements.Count == 1 && result.arrangements[0].arrangementID == "TESTARR", "Arrangement ID preserved");
+              Require(result.vocals.Count == 1 && result.vocals[0].Lyric == "test", "Lyrics preserved");
+              Require(result.toolkit.author == "test", "Toolkit metadata preserved");
+              var json = JObject.Parse(JsonConvert.SerializeObject(result));
+              Require(json["albumArt"]?.Type == JTokenType.Null, "Artwork API field remains present and null");
+              Require(json["arrangements"]?[0]?["arrangementID"]?.Value<string>() == "TESTARR", "Arrangement JSON preserved");
+          }
+          CheckSong(cache.Get(song.songID));
+          // Simulate an old cache record with a real image blob.
+          using var ms = new MemoryStream();
+          artwork.Save(ms, ImageFormat.Png);
+          cmd.CommandText = "UPDATE songs SET album_art=@art WHERE songid='test-song'";
+          cmd.Parameters.AddWithValue("@art", ms.ToArray());
+          Require(cmd.ExecuteNonQuery() == 1, "Old artwork blob inserted for compatibility test");
+          CheckSong(cache.Get(song.songID));
+          cmd.CommandText = "PRAGMA quick_check";
+          Require((string)cmd.ExecuteScalar() == "ok", "SQLite integrity");
+          Console.WriteLine("Artwork-only cache smoke tests passed.");
+          CSHARP
+      - name: Verify SQLite and JSON compatibility on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet build smoke/Smoke.csproj -c Release -o smoke-bin 2>&1 | Tee-Object diagnostics/smoke-build.log
+          $dll = (Resolve-Path smoke-bin/Smoke.dll).Path
+          Push-Location smoke-data
+          dotnet $dll 2>&1 | Tee-Object ../diagnostics/smoke-test.log
+          Pop-Location
+      - name: Verify final source diff and package executable only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $actual = @(git -C source/RockSnifferLib diff --name-only | Sort-Object)
+          $expected = @('Cache/SQLiteCache.cs','RSHelpers/PSARCUtil.cs')
+          if (Compare-Object $expected $actual) { throw 'Unexpected library source changes' }
+          if ((git -C source diff --name-only) -ne 'RockSnifferLib') { throw 'Unexpected root changes' }
+          if (git -C source/Rocksmith2014PsarcLib status --porcelain) { throw 'PSARC library changed' }
+          git -C source/RockSnifferLib diff | Out-File diagnostics/final-artwork-only.diff -Encoding utf8
+          git -C source status --short | Out-File diagnostics/final-status.txt -Encoding utf8
+          Get-ChildItem publish -File | Select-Object Name,Length | Format-Table | Out-File diagnostics/publish-files.txt
+          if (!(Test-Path publish/RockSniffer.exe)) { throw 'Missing executable' }
+          $extra = @(Get-ChildItem publish -File | Where-Object { $_.Extension -in '.dll','.json' })
+          if ($extra.Count -gt 0) { throw 'Unexpected external assemblies or runtime metadata; inspect publish-files.txt' }
+          Get-FileHash publish/RockSniffer.exe -Algorithm SHA256 | Format-List | Out-File diagnostics/sha256.txt
+          New-Item -ItemType Directory candidate | Out-Null
+          Copy-Item publish/RockSniffer.exe candidate/
+      - name: Upload artwork-only candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: RockSniffer-0.7.0-artwork-only
+          path: candidate/RockSniffer.exe
+          if-no-files-found: error
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: RockSniffer-artwork-only-diagnostics
+          path: diagnostics/
+          if-no-files-found: error
