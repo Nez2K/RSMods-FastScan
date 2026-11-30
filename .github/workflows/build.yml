@@ -1,248 +1,108 @@
-name: RSMods Fast Scan - compile targeted backport v2
+name: Build clean upstream RSMods develop
+on:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 30
     defaults:
       run:
         shell: pwsh
     steps:
-    - name: Apply reviewed targeted backport v2 (verified line endings)
-      run: |
-        $ErrorActionPreference = 'Stop'
-        $PSNativeCommandUseErrorActionPreference = $false
-        New-Item -ItemType Directory -Force output | Out-Null
-        $out = (Resolve-Path output).Path
-        $original = '77ef54ff5aabd06ded9c45408ff6864af6cd904b'
-        $fastScan = 'bc2856bf99f0738cac8923cdf7b6e5aad2d55f4d'
-        $prBase = '072a670ced59457d4110bcc35d75c9da5f6ae308'
-        function CheckGit { if ($LASTEXITCODE -ne 0) { throw "Git command failed ($LASTEXITCODE)" } }
-        git clone --no-checkout https://github.com/Lovrom8/RSMods.git source
-        CheckGit
-        git -C source config core.autocrlf false
-        CheckGit
-        git -C source checkout --detach $original
-        CheckGit
-        git -C source config user.name 'RSMods local backport build'
-        git -C source config user.email 'rsmods-build@users.noreply.github.com'
-        @("Original: $original", "Fast Scan: $fastScan", "PR base: $prBase") | Tee-Object -FilePath output/build-info.txt
-        $shared = @('DLL/Mods/Enumeration.cpp', 'DLL/Mods/Enumeration.hpp', 'DLL/Mods/ProfileSaveStreaming.cpp', 'DLL/SamplingProfiler.cpp', 'DLL/SamplingProfiler.hpp')
-        $added = @('DLL/Mods/AssetLoadDrain.cpp', 'DLL/Mods/AssetLoadDrain.hpp', 'DLL/Mods/EnumerationDrain.cpp', 'DLL/Mods/EnumerationDrain.hpp', 'DLL/Mods/EnumerationEnvironment.cpp', 'DLL/Mods/EnumerationEnvironment.hpp', 'DLL/Mods/JsonNumberHash.cpp', 'DLL/Mods/JsonNumberHash.hpp')
-        git -C source diff --exit-code $original $prBase -- @shared
-        CheckGit
-        $payload = @'
-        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
-        KyzVbZpoAAA=
-        '@
-        $compressed = [IO.MemoryStream]::new([Convert]::FromBase64String($payload))
-        $gzip = [IO.Compression.GZipStream]::new($compressed, [IO.Compression.CompressionMode]::Decompress)
-        $patchPath = Join-Path $out 'custom-integration.patch'
-        $file = [IO.File]::Create($patchPath)
-        try { $gzip.CopyTo($file) } finally { $file.Dispose(); $gzip.Dispose(); $compressed.Dispose() }
-        # Archive and checkout may have different line endings. Verify content before
-        # applying the LF patch; preserve the original checkout style afterwards.
-        $targets = @(
-            @{ Path = 'DLL/DLL.vcxproj'; Before = 'D1BCA159DE8BDC47FD5B2B1824EC2D90CA56BF445F6115C481A2B119A09EFDC7'; After = '0B21EC15072A9DF8AA0DC0357E4FB253D515BE00C0B423A85D95DF52D70494EA' }
-            @{ Path = 'DLL/DLL.vcxproj.filters'; Before = 'DCE0FA9382EA218FD02F1BC7C97E94906AC48E057A01014BE09686BB08194739'; After = 'FC65E963A5C96EEAF3987ECED087FD0BECB5BF2047AC07B7A02C65EE2093A19E' }
-            @{ Path = 'DLL/Menu.cpp'; Before = '14DC9575648FD76C8B018CE56DCC787A053AA5C3A1BFE9C6714ACE5A99A8A6FC'; After = '435774EA5BC3D15243ED9956F5CF4EBE00B427BB4DC796606821727EAA239893' }
-            @{ Path = 'DLL/ModManager.cpp'; Before = '936BEB312CBBBAD4BF8276DE8A1B0F365AE9F692C9A07B80246651851AD10860'; After = '9B2432D94852C672C779E46F4626F8A0525BA3E69AB0D91FF94595334425D4FC' }
-            @{ Path = 'DLL/ModManager.hpp'; Before = 'C028AA43EA5A337AF028C4D787F894AB2FEF8D652A3A71C0A1895188A8BC7D9E'; After = 'E07AB35D62F002AB6D2EA6D46006B3F5099AF419E4E71DB5865779D50301EBC9' }
-            @{ Path = 'DLL/Mods/EnumerationMod.cpp'; Before = '424E46C3AFB57269FD5F3A18752FD8742D5399DCB5D88D9268F90883DF341782'; After = '2989341EC1AF4B04400C2408655F15E76800F6DC2A3E90B4C98F2BA26C20E88C' }
-            @{ Path = 'DLL/Offsets.cpp'; Before = '5E27F9DFB4AAFEDD59CD5D5E9B9C7D7C6490A22541D0EB9F74E0D00A43EE569E'; After = '96999F6F6C5A42FE413C892E99B74E4901B38DCA16D7F623EE2A385F82DFE340' }
-            @{ Path = 'DLL/Offsets.hpp'; Before = 'E149FC4D9D11F33D607B1818D2FEF15943F9F9DECCC1594F01A3E34A6AA0424A'; After = '2E6DFEF4BF653E76473C20506D37BF0AC8E0A8A80F69C5B3DF997D8204692189' }
-            @{ Path = 'DLL/Settings.hpp'; Before = '9CD7BDEB290EEC0E3321492B1E74B7158C976C0847E8A9E1B17F5978F59BE554'; After = '5B12F6A8C40BC50A4216D5733F6933F7D9E73025316FDE68D8025623BA7978CE' }
-        )
-        $utf8 = [Text.UTF8Encoding]::new($false, $true)
-        function ContentHash([byte[]]$bytes) {
-            return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
-        }
-        $sourceRoot = (Resolve-Path source).Path
-        $crlf = @{}
-        foreach ($target in $targets) {
-            $path = Join-Path $sourceRoot $target.Path
-            $raw = $utf8.GetString([IO.File]::ReadAllBytes($path))
-            $lf = $raw.Replace("`r`n", "`n")
-            if ($lf.Contains("`r")) { throw "Unexpected bare CR in $($target.Path)" }
-            $crlf[$target.Path] = $raw.Contains("`r`n")
-            if ($crlf[$target.Path] -and $raw.Replace("`r`n", '').Contains("`n")) { throw "Unexpected mixed line endings in $($target.Path)" }
-            $bytes = $utf8.GetBytes($lf)
-            if ((ContentHash $bytes) -ne $target.Before) { throw "Original source content mismatch: $($target.Path)" }
-            [IO.File]::WriteAllBytes($path, $bytes)
-            "Verified original content: $($target.Path) (CRLF=$($crlf[$target.Path]))" | Tee-Object -FilePath output/line-ending-checks.txt -Append
-        }
-        git -C source apply --check --whitespace=nowarn $patchPath
-        CheckGit
-        git -C source apply --whitespace=nowarn $patchPath
-        CheckGit
-        foreach ($target in $targets) {
-            $path = Join-Path $sourceRoot $target.Path
-            $lf = $utf8.GetString([IO.File]::ReadAllBytes($path)).Replace("`r`n", "`n")
-            if ((ContentHash ($utf8.GetBytes($lf))) -ne $target.After) { throw "Patched source content mismatch: $($target.Path)" }
-            if ($crlf[$target.Path]) { $lf = $lf.Replace("`n", "`r`n") }
-            [IO.File]::WriteAllBytes($path, $utf8.GetBytes($lf))
-            "Verified patched content: $($target.Path)" | Tee-Object -FilePath output/line-ending-checks.txt -Append
-        }
-        'All nine custom source files passed content verification.' | Tee-Object -FilePath output/line-ending-checks.txt -Append
-        $copy = $shared + $added
-        git -C source restore --source=$fastScan --staged --worktree -- @copy
-        CheckGit
-        git -C source add -u
-        CheckGit
-        $metroFiles = @(git -C source ls-tree -r --name-only $original -- DLL | Where-Object { $_ -match '(?i)metronome' })
-        if ($metroFiles.Count -ne 15) { throw 'Unexpected metronome file count' }
-        git -C source diff --cached --exit-code $original -- @metroFiles
-        CheckGit
-        $allowed = $copy + @('DLL/Settings.hpp','DLL/Mods/EnumerationMod.cpp','DLL/ModManager.cpp','DLL/ModManager.hpp','DLL/Offsets.cpp','DLL/Offsets.hpp','DLL/Menu.cpp','DLL/DLL.vcxproj','DLL/DLL.vcxproj.filters')
-        $changed = @(git -C source diff --cached --name-only $original)
-        if (@(Compare-Object ($allowed | Sort-Object) ($changed | Sort-Object)).Count -ne 0) { throw 'Unexpected changed files' }
-        git -C source diff --cached --stat $original | Tee-Object -FilePath output/backport-stat.txt
-        git -C source diff --cached --binary "--output=$out/backport.diff" $original
-        CheckGit
-        git -C source commit -m 'Backport PR 251 to original metronome revision'
-        CheckGit
-        "Backport commit: $((git -C source rev-parse HEAD).Trim())" | Add-Content output/build-info.txt
-        git -C source submodule update --init --recursive
-        CheckGit
-        'All original metronome source files unchanged; upstream settings integrated into EnumerationMod schema.' | Add-Content output/build-info.txt
-    - name: Compile Release Win32
-      run: |
-        $ErrorActionPreference = 'Stop'
-        $src = (Resolve-Path source).Path
-        $out = (Resolve-Path output).Path
-        $proj = Join-Path $src 'DLL/DLL.vcxproj'
-        $env:GitCommitHashFull = (git -C $src rev-parse HEAD).Trim()
-        $env:GitCommitHash = $env:GitCommitHashFull.Substring(0,8)
-        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-        $msbuild = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1
-        if (!$msbuild) { throw 'MSBuild C++ toolchain not found' }
-        [xml]$xml = Get-Content $proj -Raw
-        foreach ($node in @($xml.SelectNodes("//*[local-name()='PostBuildEvent']"))) { [void]$node.ParentNode.RemoveChild($node) }
-        $xml.Save($proj)
-        $solutionDir = ($src -replace '\\','/') + '/'
-        $outputDir = ($out -replace '\\','/') + '/'
-        & $msbuild $proj /t:Build /m '/p:Configuration=Release' '/p:Platform=Win32' "/p:SolutionDir=$solutionDir" "/p:OutDir=$outputDir" '/p:PostBuildEventUseInBuild=false' '/p:PostBuildEvent=' /fl "/flp:logfile=$out/build.log;verbosity=normal"
-        if ($LASTEXITCODE -ne 0) { throw 'Compilation failed; see build.log' }
-        $dll = Join-Path $out 'xinput1_3.dll'
-        if (!(Test-Path $dll)) { throw 'Expected DLL not found' }
-        $bytes = [IO.File]::ReadAllBytes($dll)
-        if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4d -or $bytes[1] -ne 0x5a) { throw 'Not a PE file' }
-        $pe = [BitConverter]::ToInt32($bytes,60)
-        if ($pe -lt 0 -or ($pe + 24) -gt $bytes.Length -or [BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,$pe+4) -ne 0x14c -or (([BitConverter]::ToUInt16($bytes,$pe+22) -band 0x2000) -eq 0)) { throw 'Not a 32-bit DLL' }
-        $strings = [Text.Encoding]::ASCII.GetString($bytes)
-        if (!$strings.Contains('MetronomeMod') -or !$strings.Contains('FastEnumeration')) { throw 'Expected feature markers not found in compiled DLL; inspect before testing' }
-        "SHA256: $((Get-FileHash $dll -Algorithm SHA256).Hash)" | Add-Content output/build-info.txt
-        'Release Win32; source and feature-marker checks passed; NOT runtime-tested.' | Add-Content output/build-info.txt
-        New-Item -ItemType Directory -Force validated | Out-Null
-        Copy-Item $dll validated/
-        Copy-Item output/build-info.txt validated/
-    - name: Upload build diagnostics
-      if: always()
-      uses: actions/upload-artifact@v4
-      with:
-        name: RSMods-build-diagnostics
-        path: output/
-        if-no-files-found: warn
-    - name: Upload replacement DLL
-      if: success()
-      uses: actions/upload-artifact@v4
-      with:
-        name: RSMods-FastScan-Win32
-        path: validated/
-        if-no-files-found: error
-on:
-  workflow_dispatch:
+      - name: Fetch upstream and inspect features
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force output | Out-Null
+          function CheckGit { if ($LASTEXITCODE -ne 0) { throw "Git failed ($LASTEXITCODE)" } }
+          git -c core.autocrlf=false clone --branch develop --single-branch --no-tags https://github.com/Lovrom8/RSMods.git source
+          CheckGit
+          $revision = (git -C source rev-parse HEAD).Trim()
+          CheckGit
+          git -C source checkout --detach $revision
+          CheckGit
+          @('Repository: https://github.com/Lovrom8/RSMods.git', 'Branch: develop', "Commit: $revision", 'No backport or custom C++ patches applied.', 'Build only: not approved for installation or runtime use.') | Set-Content output/build-info.txt
+          git -C source log -1 --format=fuller | Tee-Object -FilePath output/commit.txt
+          CheckGit
+          git -C source log -20 --oneline | Set-Content output/recent-commits.txt
+          CheckGit
+          git -C source merge-base --is-ancestor bc2856bf99f0738cac8923cdf7b6e5aad2d55f4d HEAD
+          $ancestor = $LASTEXITCODE
+          "PR 251 ancestry check exit code: $ancestor (0=yes, 1=no, other=unknown)" | Add-Content output/build-info.txt
+          $tree = @(git -C source ls-tree -r --name-only HEAD)
+          CheckGit
+          $tree | Set-Content output/source-tree.txt
+          $proj = 'source/DLL/DLL.vcxproj'
+          if (!(Test-Path $proj)) { throw 'Upstream DLL project moved; inspect source-tree.txt' }
+          $project = Get-Content $proj -Raw
+          $metro = @($tree | Where-Object { $_ -match '(?i)metronome' })
+          $metro | Set-Content output/metronome-source.txt
+          $scan = @($tree | Where-Object { $_ -match '(?i)(EnumerationDrain|AssetLoadDrain|SamplingProfiler|JsonNumberHash|EnumerationEnvironment)' })
+          $scan | Set-Content output/fastscan-source.txt
+          "Metronome-named paths: $($metro.Count)" | Add-Content output/build-info.txt
+          "Metronome C++ source listed in project: $($project -match '(?i)Metronome[^"<>]*\.cpp')" | Add-Content output/build-info.txt
+          "EnumerationDrain.cpp listed in project: $($project -match 'EnumerationDrain\.cpp')" | Add-Content output/build-info.txt
+          "AssetLoadDrain.cpp listed in project: $($project -match 'AssetLoadDrain\.cpp')" | Add-Content output/build-info.txt
+          # grep exit code 1 is normal when a feature is absent.
+          git -C source grep -n -I -E 'FastEnumeration|MetronomeMod|RSMods_profiling\.txt' -- DLL | Set-Content output/feature-references.txt
+          if ($LASTEXITCODE -gt 1) { throw 'Feature search failed' }
+          Copy-Item $proj output/upstream-DLL.vcxproj.txt
+          git -C source submodule update --init --recursive
+          CheckGit
+          git -C source submodule status --recursive | Set-Content output/submodules.txt
+          CheckGit
+          git -C source status --porcelain --untracked-files=no | Set-Content output/source-status-before.txt
+          CheckGit
+          if (Get-Content output/source-status-before.txt) { throw 'Tracked source is not clean' }
+      - name: Compile upstream Release Win32
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = (Resolve-Path source).Path
+          $out = (Resolve-Path output).Path
+          $proj = Join-Path $src 'DLL/DLL.vcxproj'
+          $env:GitCommitHashFull = (git -C $src rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve build revision' }
+          $env:GitCommitHash = $env:GitCommitHashFull.Substring(0,8)
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $msbuild = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1
+          if (!$msbuild) { throw 'MSBuild C++ toolchain not found' }
+          $solutionDir = ($src -replace '\\','/') + '/'
+          $outputDir = ($out -replace '\\','/') + '/'
+          # Suppress deployment steps using MSBuild properties, not source edits.
+          & $msbuild $proj /t:Build /m '/p:Configuration=Release' '/p:Platform=Win32' "/p:SolutionDir=$solutionDir" "/p:OutDir=$outputDir" '/p:PostBuildEventUseInBuild=false' '/p:PostBuildEvent=' /fl "/flp:logfile=$out/build.log;verbosity=normal"
+          if ($LASTEXITCODE -ne 0) { throw 'Compilation failed; see build.log' }
+          git -C $src diff --exit-code HEAD --
+          if ($LASTEXITCODE -ne 0) { throw 'Tracked source changed during build' }
+          git -C $src status --porcelain --untracked-files=no | Set-Content output/source-status-after.txt
+          if ($LASTEXITCODE -ne 0 -or (Get-Content output/source-status-after.txt)) { throw 'Tracked checkout is not clean after build' }
+          $dll = Join-Path $out 'xinput1_3.dll'
+          if (!(Test-Path $dll)) { throw 'Expected DLL not found' }
+          $bytes = [IO.File]::ReadAllBytes($dll)
+          if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4d -or $bytes[1] -ne 0x5a) { throw 'Not a PE file' }
+          $pe = [BitConverter]::ToInt32($bytes,60)
+          if ($pe -lt 0 -or ($pe + 26) -gt $bytes.Length -or [BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,$pe+4) -ne 0x14c -or (([BitConverter]::ToUInt16($bytes,$pe+22) -band 0x2000) -eq 0) -or [BitConverter]::ToUInt16($bytes,$pe+24) -ne 0x10b) { throw 'Not a 32-bit PE DLL' }
+          $ascii = [Text.Encoding]::ASCII.GetString($bytes)
+          "Compiled FastEnumeration marker: $($ascii.Contains('FastEnumeration'))" | Add-Content output/build-info.txt
+          "Compiled MetronomeMod marker: $($ascii.Contains('MetronomeMod'))" | Add-Content output/build-info.txt
+          "Compiled MidiMod marker: $($ascii.Contains('MidiMod'))" | Add-Content output/build-info.txt
+          "SHA256: $((Get-FileHash $dll -Algorithm SHA256).Hash)" | Add-Content output/build-info.txt
+          'Release Win32; PE and tracked-source checks passed. Feature markers do not prove runtime functionality.' | Add-Content output/build-info.txt
+          Get-Content output/build-info.txt
+          New-Item -ItemType Directory -Force candidate | Out-Null
+          Copy-Item $dll candidate/
+          Copy-Item output/build-info.txt candidate/
+      - name: Upload inspection and build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: RSMods-Upstream-diagnostics
+          path: output/
+          if-no-files-found: warn
+      - name: Upload upstream candidate (not runtime tested)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: RSMods-Upstream-Develop-Win32
+          path: candidate/
+          if-no-files-found: error
