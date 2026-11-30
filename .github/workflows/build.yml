@@ -37,24 +37,27 @@ jobs:
           if (!(Test-Path $proj)) { throw 'Upstream DLL project moved; inspect source-tree.txt' }
           $project = Get-Content $proj -Raw
           $metro = @($tree | Where-Object { $_ -match '(?i)metronome' })
-          $metro | Set-Content output/metronome-source.txt
+          [IO.File]::WriteAllLines((Join-Path (Resolve-Path output).Path "metronome-source.txt"), [string[]]$metro)
           $scan = @($tree | Where-Object { $_ -match '(?i)(EnumerationDrain|AssetLoadDrain|SamplingProfiler|JsonNumberHash|EnumerationEnvironment)' })
-          $scan | Set-Content output/fastscan-source.txt
+          [IO.File]::WriteAllLines((Join-Path (Resolve-Path output).Path "fastscan-source.txt"), [string[]]$scan)
           "Metronome-named paths: $($metro.Count)" | Add-Content output/build-info.txt
           "Metronome C++ source listed in project: $($project -match '(?i)Metronome[^"<>]*\.cpp')" | Add-Content output/build-info.txt
           "EnumerationDrain.cpp listed in project: $($project -match 'EnumerationDrain\.cpp')" | Add-Content output/build-info.txt
           "AssetLoadDrain.cpp listed in project: $($project -match 'AssetLoadDrain\.cpp')" | Add-Content output/build-info.txt
           # grep exit code 1 is normal when a feature is absent.
-          git -C source grep -n -I -E 'FastEnumeration|MetronomeMod|RSMods_profiling\.txt' -- DLL | Set-Content output/feature-references.txt
+          $features = @(git -C source grep -n -I -E 'FastEnumeration|MetronomeMod|RSMods_profiling\.txt' -- DLL)
           if ($LASTEXITCODE -gt 1) { throw 'Feature search failed' }
+          [IO.File]::WriteAllLines((Join-Path (Resolve-Path output).Path "feature-references.txt"), [string[]]$features)
           Copy-Item $proj output/upstream-DLL.vcxproj.txt
           git -C source submodule update --init --recursive
           CheckGit
           git -C source submodule status --recursive | Set-Content output/submodules.txt
           CheckGit
-          git -C source status --porcelain --untracked-files=no | Set-Content output/source-status-before.txt
+          $statusBefore = @(git -C source status --porcelain --untracked-files=no)
           CheckGit
-          if (Get-Content output/source-status-before.txt) { throw 'Tracked source is not clean' }
+          [IO.File]::WriteAllLines((Join-Path (Resolve-Path output).Path "source-status-before.txt"), [string[]]$statusBefore)
+          if ($statusBefore.Count -ne 0) { throw 'Tracked source is not clean' }
+          Write-Host 'Tracked checkout is clean before build.'
       - name: Compile upstream Release Win32
         run: |
           $ErrorActionPreference = 'Stop'
@@ -74,8 +77,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Compilation failed; see build.log' }
           git -C $src diff --exit-code HEAD --
           if ($LASTEXITCODE -ne 0) { throw 'Tracked source changed during build' }
-          git -C $src status --porcelain --untracked-files=no | Set-Content output/source-status-after.txt
-          if ($LASTEXITCODE -ne 0 -or (Get-Content output/source-status-after.txt)) { throw 'Tracked checkout is not clean after build' }
+          $statusAfter = @(git -C $src status --porcelain --untracked-files=no)
+          if ($LASTEXITCODE -ne 0) { throw 'Git status failed after build' }
+          [IO.File]::WriteAllLines((Join-Path $out "source-status-after.txt"), [string[]]$statusAfter)
+          if ($statusAfter.Count -ne 0) { throw 'Tracked checkout is not clean after build' }
+          Write-Host 'Tracked checkout is clean after build.'
           $dll = Join-Path $out 'xinput1_3.dll'
           if (!(Test-Path $dll)) { throw 'Expected DLL not found' }
           $bytes = [IO.File]::ReadAllBytes($dll)
