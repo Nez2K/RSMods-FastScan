@@ -1,81 +1,208 @@
-name: RSMods Fast Scan - targeted backport analysis
-on:
-  workflow_dispatch:
+name: RSMods Fast Scan - compile targeted backport
 permissions:
   contents: read
 jobs:
-  analyze:
+  build:
     runs-on: windows-2022
-    timeout-minutes: 25
+    timeout-minutes: 45
     defaults:
       run:
         shell: pwsh
     steps:
-      - name: Export exact source revisions and isolate PR 251
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $false
-          New-Item -ItemType Directory -Force output | Out-Null
-          $out = (Resolve-Path output).Path
-          $original = '77ef54ff5aabd06ded9c45408ff6864af6cd904b'
-          $fastScan = 'bc2856bf99f0738cac8923cdf7b6e5aad2d55f4d'
-          git clone --no-checkout https://github.com/Lovrom8/RSMods.git source
-          if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-          foreach ($rev in @($original, $fastScan)) {
-            git -C source cat-file -e "${rev}^{commit}"
-            if ($LASTEXITCODE -ne 0) { throw "Commit missing: $rev" }
-          }
-          $parents = ((git -C source rev-list --parents -n 1 $fastScan).Trim() -split '\s+')
-          if ($LASTEXITCODE -ne 0 -or $parents.Count -ne 3 -or $parents[0] -ne $fastScan) { throw 'Expected two-parent PR merge commit' }
-          $prBase = $parents[1]
-          $prHead = $parents[2]
-          $base = (git -C source merge-base $original $fastScan).Trim()
-          @("Original: $original", "PR merge: $fastScan", "PR target parent: $prBase", "PR source parent: $prHead", "Branch common ancestor: $base") | Tee-Object -FilePath output/revisions.txt
-          git -C source diff --name-status $prBase $fastScan | Tee-Object -FilePath output/pr251-files.txt
-          if ($LASTEXITCODE -ne 0) { throw 'PR file list failed' }
-          git -C source diff --stat $prBase $fastScan | Out-File output/pr251-stat.txt -Encoding utf8
-          git -C source diff --binary --full-index "--output=$out/pr251.patch" $prBase $fastScan
-          if ($LASTEXITCODE -ne 0) { throw 'PR patch export failed' }
-          git -C source log --oneline "$prBase..$fastScan" | Out-File output/pr251-commits.txt -Encoding utf8
-          foreach ($item in @(@{Name='original';Rev=$original}, @{Name='pr-before';Rev=$prBase}, @{Name='pr-after';Rev=$fastScan})) {
-            git -C source ls-tree -r --name-only $item.Rev | Out-File "output/$($item.Name)-tree.txt" -Encoding utf8
-            # DLL source, including framework, build project and supporting files. No game or user data.
-            git -C source archive --format=zip "--output=$out/$($item.Name)-DLL-source.zip" $item.Rev DLL
-            if ($LASTEXITCODE -ne 0) { throw "Source archive failed: $($item.Name)" }
-            # Capture upstream build instructions if available, without needing to build yet.
-            $extras = @(git -C source ls-tree --name-only $item.Rev | Where-Object { $_ -match '^(\.github|\.gitmodules|README.*|.*\.slnx?|.*\.props|.*\.targets|Directory\.Build\..*)$' })
-            if ($extras.Count -gt 0) {
-              git -C source archive --format=zip "--output=$out/$($item.Name)-build-source.zip" $item.Rev -- @extras
-              if ($LASTEXITCODE -ne 0) { throw "Build metadata archive failed: $($item.Name)" }
-            }
-          }
-      - name: Trial application of PR only (no compilation)
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $false
-          $out = (Resolve-Path output).Path
-          $original = '77ef54ff5aabd06ded9c45408ff6864af6cd904b'
-          $fastScan = 'bc2856bf99f0738cac8923cdf7b6e5aad2d55f4d'
-          git -C source checkout --detach $original
-          if ($LASTEXITCODE -ne 0) { throw 'Original checkout failed' }
-          git -C source config user.name 'RSMods FastScan analysis'
-          git -C source config user.email 'rsmods-build@users.noreply.github.com'
-          git -C source -c rerere.enabled=false cherry-pick --no-commit -m 1 $fastScan 2>&1 | Tee-Object -FilePath output/pr251-trial.log
-          $trialExit = $LASTEXITCODE
-          "Trial exit code: $trialExit" | Tee-Object -FilePath output/trial-result.txt
-          $conflicts = @(git -C source diff --name-only --diff-filter=U)
-          "Conflict count: $($conflicts.Count)" | Tee-Object -FilePath output/trial-result.txt -Append
-          $conflicts | Tee-Object -FilePath output/pr251-conflicts.txt
-          git -C source status --short | Out-File output/pr251-trial-status.txt -Encoding utf8
-          git -C source diff --cc "--output=$out/pr251-trial-conflicts.diff"
-          git -C source diff --cached --binary "--output=$out/pr251-trial-staged.diff" $original
-          if ($trialExit -ne 0 -and $conflicts.Count -eq 0) { throw 'Trial failed without reported merge conflicts; review logs' }
-          'Diagnostic run only: no source changes pushed and no DLL compiled.' | Tee-Object -FilePath output/trial-result.txt -Append
-      - name: Upload backport source and diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: RSMods-backport-source
-          path: output/
-          if-no-files-found: error
-          retention-days: 7
+    - name: Apply reviewed targeted backport
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $false
+        New-Item -ItemType Directory -Force output | Out-Null
+        $out = (Resolve-Path output).Path
+        $original = '77ef54ff5aabd06ded9c45408ff6864af6cd904b'
+        $fastScan = 'bc2856bf99f0738cac8923cdf7b6e5aad2d55f4d'
+        $prBase = '072a670ced59457d4110bcc35d75c9da5f6ae308'
+        function CheckGit { if ($LASTEXITCODE -ne 0) { throw "Git command failed ($LASTEXITCODE)" } }
+        git clone --no-checkout https://github.com/Lovrom8/RSMods.git source
+        CheckGit
+        git -C source config core.autocrlf false
+        CheckGit
+        git -C source checkout --detach $original
+        CheckGit
+        git -C source config user.name 'RSMods local backport build'
+        git -C source config user.email 'rsmods-build@users.noreply.github.com'
+        @("Original: $original", "Fast Scan: $fastScan", "PR base: $prBase") | Tee-Object -FilePath output/build-info.txt
+        $shared = @('DLL/Mods/Enumeration.cpp', 'DLL/Mods/Enumeration.hpp', 'DLL/Mods/ProfileSaveStreaming.cpp', 'DLL/SamplingProfiler.cpp', 'DLL/SamplingProfiler.hpp')
+        $added = @('DLL/Mods/AssetLoadDrain.cpp', 'DLL/Mods/AssetLoadDrain.hpp', 'DLL/Mods/EnumerationDrain.cpp', 'DLL/Mods/EnumerationDrain.hpp', 'DLL/Mods/EnumerationEnvironment.cpp', 'DLL/Mods/EnumerationEnvironment.hpp', 'DLL/Mods/JsonNumberHash.cpp', 'DLL/Mods/JsonNumberHash.hpp')
+        git -C source diff --exit-code $original $prBase -- @shared
+        CheckGit
+        $payload = @'
+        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
+        '@
+        $compressed = [IO.MemoryStream]::new([Convert]::FromBase64String($payload))
+        $gzip = [IO.Compression.GZipStream]::new($compressed, [IO.Compression.CompressionMode]::Decompress)
+        $patchPath = Join-Path $out 'custom-integration.patch'
+        $file = [IO.File]::Create($patchPath)
+        try { $gzip.CopyTo($file) } finally { $file.Dispose(); $gzip.Dispose(); $compressed.Dispose() }
+        git -C source apply --check --whitespace=nowarn $patchPath
+        CheckGit
+        git -C source apply --whitespace=nowarn $patchPath
+        CheckGit
+        $copy = $shared + $added
+        git -C source restore --source=$fastScan --staged --worktree -- @copy
+        CheckGit
+        git -C source add -u
+        CheckGit
+        $metroFiles = @(git -C source ls-tree -r --name-only $original -- DLL | Where-Object { $_ -match '(?i)metronome' })
+        if ($metroFiles.Count -ne 15) { throw 'Unexpected metronome file count' }
+        git -C source diff --cached --exit-code $original -- @metroFiles
+        CheckGit
+        $allowed = $copy + @('DLL/Settings.hpp','DLL/Mods/EnumerationMod.cpp','DLL/ModManager.cpp','DLL/ModManager.hpp','DLL/Offsets.cpp','DLL/Offsets.hpp','DLL/Menu.cpp','DLL/DLL.vcxproj','DLL/DLL.vcxproj.filters')
+        $changed = @(git -C source diff --cached --name-only $original)
+        if (@(Compare-Object ($allowed | Sort-Object) ($changed | Sort-Object)).Count -ne 0) { throw 'Unexpected changed files' }
+        git -C source diff --cached --stat $original | Tee-Object -FilePath output/backport-stat.txt
+        git -C source diff --cached --binary "--output=$out/backport.diff" $original
+        CheckGit
+        git -C source commit -m 'Backport PR 251 to original metronome revision'
+        CheckGit
+        "Backport commit: $((git -C source rev-parse HEAD).Trim())" | Add-Content output/build-info.txt
+        git -C source submodule update --init --recursive
+        CheckGit
+        'All original metronome source files unchanged; upstream settings integrated into EnumerationMod schema.' | Add-Content output/build-info.txt
+    - name: Compile Release Win32
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $src = (Resolve-Path source).Path
+        $out = (Resolve-Path output).Path
+        $proj = Join-Path $src 'DLL/DLL.vcxproj'
+        $env:GitCommitHashFull = (git -C $src rev-parse HEAD).Trim()
+        $env:GitCommitHash = $env:GitCommitHashFull.Substring(0,8)
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+        $msbuild = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1
+        if (!$msbuild) { throw 'MSBuild C++ toolchain not found' }
+        [xml]$xml = Get-Content $proj -Raw
+        foreach ($node in @($xml.SelectNodes("//*[local-name()='PostBuildEvent']"))) { [void]$node.ParentNode.RemoveChild($node) }
+        $xml.Save($proj)
+        $solutionDir = ($src -replace '\\','/') + '/'
+        $outputDir = ($out -replace '\\','/') + '/'
+        & $msbuild $proj /t:Build /m '/p:Configuration=Release' '/p:Platform=Win32' "/p:SolutionDir=$solutionDir" "/p:OutDir=$outputDir" '/p:PostBuildEventUseInBuild=false' '/p:PostBuildEvent=' /fl "/flp:logfile=$out/build.log;verbosity=normal"
+        if ($LASTEXITCODE -ne 0) { throw 'Compilation failed; see build.log' }
+        $dll = Join-Path $out 'xinput1_3.dll'
+        if (!(Test-Path $dll)) { throw 'Expected DLL not found' }
+        $bytes = [IO.File]::ReadAllBytes($dll)
+        if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4d -or $bytes[1] -ne 0x5a) { throw 'Not a PE file' }
+        $pe = [BitConverter]::ToInt32($bytes,60)
+        if ($pe -lt 0 -or ($pe + 24) -gt $bytes.Length -or [BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,$pe+4) -ne 0x14c -or (([BitConverter]::ToUInt16($bytes,$pe+22) -band 0x2000) -eq 0)) { throw 'Not a 32-bit DLL' }
+        $strings = [Text.Encoding]::ASCII.GetString($bytes)
+        if (!$strings.Contains('MetronomeMod') -or !$strings.Contains('FastEnumeration')) { throw 'Expected feature markers not found in compiled DLL; inspect before testing' }
+        "SHA256: $((Get-FileHash $dll -Algorithm SHA256).Hash)" | Add-Content output/build-info.txt
+        'Release Win32; source and feature-marker checks passed; NOT runtime-tested.' | Add-Content output/build-info.txt
+        New-Item -ItemType Directory -Force validated | Out-Null
+        Copy-Item $dll validated/
+        Copy-Item output/build-info.txt validated/
+    - name: Upload build diagnostics
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: RSMods-build-diagnostics
+        path: output/
+        if-no-files-found: warn
+    - name: Upload replacement DLL
+      if: success()
+      uses: actions/upload-artifact@v4
+      with:
+        name: RSMods-FastScan-Win32
+        path: validated/
+        if-no-files-found: error
+on:
+  workflow_dispatch:
