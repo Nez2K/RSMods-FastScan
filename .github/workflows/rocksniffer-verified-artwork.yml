@@ -1,0 +1,329 @@
+name: RockSniffer 0.7.0 - verified artwork only
+'on':
+  workflow_dispatch: null
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - name: Checkout verified release target
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p diagnostics
+        rev=1a8a1ad37d95b8f036666ad1d8103b6d452bedf4
+        git -c core.autocrlf=false clone --no-checkout https://github.com/kokolihapihvi/RockSniffer.git source
+        git -C source checkout --detach "$rev"
+        git -C source -c core.autocrlf=false submodule update --init --recursive
+        git -C source rev-parse HEAD > diagnostics/revision.txt
+        git -C source submodule status --recursive > diagnostics/submodules.txt
+        test "$(git -C source rev-parse HEAD)" = "$rev"
+        test "$(git -C source/RockSnifferLib rev-parse HEAD)" = 25532fee20d7afe79f1672d6600a1cd35e1924d5
+        test "$(git -C source/Rocksmith2014PsarcLib rev-parse HEAD)" = bf741a7a506b72f308df781e4098ba446392511d
+        test -z "$(git -C source status --porcelain)"
+        cat > verify_bundle.py <<'PYTHON'
+        import sys, pathlib, hashlib, struct, re, json, zlib
+        sha=lambda b:hashlib.sha256(b).hexdigest()
+        expected={'System.Private.Windows.Core.dll': 'c8c765fe176a116d2c2c3f15cd712e0d8977bd9afc6b5c379f2838075ce2f018', 'DiscordRPC.dll': '81ea8dba7c9724aaebd0bd2b690c8adddce1cf7c4b389700cac4145fd0793250', 'RockSniffer.runtimeconfig.json': '9950d4583cfc9a106857c0d5b8a75b53e8774852b57b80bc3823a74d44a4d87f', 'RockSnifferLib.dll': '19f127295b8c3d530933136c0402bdbd620ee09efd7db7e1f7a78a7801f39f63', 'RockSniffer.dll': '4ad7e5322d1cac58724abdafaa85b6a14f1e6b3d1d876a53c1eb43fe631b5d93', 'BouncyCastle.Crypto.dll': 'f42b8609854d80d7f81f276340504aa5e82bbe4d73d05080fef1fcca2444b4d5', 'Newtonsoft.Json.dll': 'a28c251dfe36d881e9e2462e171441b8b0ec156fe3f452602c9149b1b9efe05b', 'System.Private.Windows.GdiPlus.dll': 'eaa2c333b39a372933a704881657407681afdc6749e64e86d5bf1d73311a524e', 'RockSniffer.deps.json': 'eef3b90fbabedf850dae11c42a9c0a3856753a909bbe7ec25c653a6cc7704940', 'System.Drawing.Common.dll': '7b72da2ecca0107ce24aac941f84359312a208af3b7569bbb6801ff7f5107c79', 'Rocksmith2014PsarcLib.dll': '4b6e2dc00dd117a9ef5502618cb6e3b50ca46ec8eb29d11b04feda2ed93a9422', 'Microsoft.Win32.SystemEvents.dll': '9e1f2b79544dd2e701f55519e6c1e87d1925a5f628a4737106c4a25f51e30748', 'SQLite.Interop.dll': '1111916dc329a13bd627b2cd90c9b2263de9923fd0bb6059c69c52332f360c37', 'Pfim.dll': '5041386a568bd5729b416998fd7b6dffe4c01affbdd0e443ca5c80a975883499', 'System.Data.SQLite.dll': 'fa3d7678272b10dfa0be3d959f0aea38a58b75caf1bba06d6781218ced489620'}
+
+        def bundle(path):
+            a=path.read_bytes()
+            sig=bytes.fromhex('8b1202b96a612038727b930214d7a03213f5b9e6efae3318ee3b2dce24b36aae')
+            i=a.index(sig); assert i>=8 and a.count(sig)==1
+            p=struct.unpack_from('<Q',a,i-8)[0]
+            major,minor,n=struct.unpack_from('<III',a,p); p+=12
+            assert major==6 and minor==0 and 0<n<100
+            def string():
+                nonlocal p
+                length=shift=0
+                while True:
+                    v=a[p]; p+=1; length|=(v&127)<<shift
+                    if not v&128: break
+                    shift+=7; assert shift<35
+                s=a[p:p+length].decode('utf-8'); p+=length; return s
+            string(); p+=40
+            files={}
+            for _ in range(n):
+                off,size,compressed,kind=struct.unpack_from('<QQQB',a,p);p+=25
+                name=string()
+                assert name not in files and pathlib.PureWindowsPath(name).name==name and pathlib.PurePosixPath(name).name==name
+                assert 0<off and off+(compressed or size)<=len(a)
+                data=a[off:off+(compressed or size)]
+                if compressed: data=zlib.decompress(data,-15)
+                assert len(data)==size
+                files[name]=data
+            return files
+
+        def main_normalized(data):
+            # Original and audited assemblies share identical PE and CLI metadata layouts.
+            # Mask only COFF timestamp, the two generated regex identifier suffixes, and the sole GUID (MVID).
+            assert len(data)==71168 and data[128:132]==b'PE\0\0'
+            a=bytearray(data); a[136:140]=bytes(4); a[58568:58584]=bytes(16)
+            for start,end,suffix in [(29942,30006,b'__AddonIdRegex'),(36658,36722,b'__Utilities')]:
+                assert data[start-18:start]==b'RegexGenerator_g>F'
+                assert re.fullmatch(rb'[A-F0-9]{64}',data[start:end]) and data[end:end+len(suffix)]==suffix
+                a[start:end]=bytes(64)
+            return sha(a)
+
+        mode=sys.argv[1]; path=pathlib.Path(sys.argv[2]); out=pathlib.Path(sys.argv[3]); out.mkdir(parents=True,exist_ok=True)
+        files=bundle(path); assert set(files)==set(expected), (set(files)^set(expected))
+        report=[]
+        for name,data in sorted(files.items()):
+            actual=sha(data); ref=expected[name]
+            if name=='RockSniffer.dll':
+                assert main_normalized(data)=='4862032be4296e78294c90a09dd3f58ec6f5017253e68b07d14993160b4fe856', 'Main assembly differs outside reviewed metadata'
+            elif name=='RockSnifferLib.dll' and mode=='candidate':
+                assert actual!=ref, 'Artwork patch did not change library'
+            elif name.endswith('.dll'):
+                assert actual==ref, 'Unexpected original dependency mismatch: '+name
+            # JSON may contain packaging/SDK metadata; baseline-to-candidate check below still applies.
+            report.append(f'{name}: {actual} | original exact={actual==ref}')
+            (out/name).write_bytes(data)
+        if mode=='candidate':
+            baseline=pathlib.Path(sys.argv[4]);
+            for name,data in files.items():
+                if name=='RockSnifferLib.dll': continue
+                assert data==(baseline/name).read_bytes(), 'Unexpected baseline-to-candidate bundle change: '+name
+        print('\n'.join(report)); print('Bundle verification passed: '+mode)
+
+        PYTHON
+    - uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: 11.0.100
+    - name: Build and verify untouched baseline bundle
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd source
+        dotnet --info > ../diagnostics/baseline-dotnet-info.txt
+        test "$(dotnet --version)" = 11.0.100
+        dotnet restore 2>&1 | tee ../diagnostics/baseline-restore.log
+        dotnet build --configuration Release --no-restore 2>&1 | tee ../diagnostics/baseline-build.log
+        dotnet publish RockSniffer -c Release -o ../baseline-publish --runtime win-x64 --framework=net10.0 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true 2>&1 | tee ../diagnostics/baseline-publish.log
+        cd ..
+        python3 verify_bundle.py baseline baseline-publish/RockSniffer.exe baseline-assemblies | tee diagnostics/baseline-bundle-verification.txt
+    - name: Apply only verified artwork edits
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 - <<'PYTHON'
+        import pathlib, hashlib, json, subprocess
+        root = pathlib.Path('source')
+        entries = json.loads('[{"path": "RockSnifferLib/RSHelpers/PSARCUtil.cs", "before": "dc64a24bea4ddf804f85f7f86f6de572a3337eb3249bba67c4898ccc8dcae5c1", "after": "b8dee16b3eb0f09cbd8d41340cd7ab0b1422915b854675bb7776941bd4c03dab", "edits": [["                            if (details.albumArt == null)\\n                            {\\n                                try\\n                                {\\n                                    details.albumArt = loader.ExtractAlbumArt(arrangement).Bitmap;\\n                                }\\n                                catch (Exception e)\\n                                {\\n                                    Logger.LogError(\\"Warning: couldn\'t extract album art for {0}\\", arrangement.SongName);\\n#if DEBUG\\n                                    Logger.LogException(e);\\n#endif\\n\\n                                    details.albumArt = new Bitmap(1, 1);\\n                                }\\n                            }\\n", "                            // Artwork is intentionally omitted in the RS Descriptor build.\\n"]]}, {"path": "RockSnifferLib/Cache/SQLiteCache.cs", "before": "62c97c88d1c7ccd85650288a4075f06b2c99e717482e5821a17a6ab62bb9056d", "after": "402d8bd4b2cb483319cf664287e99f0eb2c70e340ad96e3409fee32f1cde3cd5", "edits": [["                    cmd.Parameters[\\"@album_art\\"].Value = null;\\n", "                    cmd.Parameters[\\"@album_art\\"].Value = DBNull.Value;\\n"], ["\\n                    if (sd.albumArt != null)\\n                    {\\n                        using (var ms = new MemoryStream())\\n                        {\\n                            sd.albumArt.Save(ms, ImageFormat.Png);\\n\\n                            cmd.Parameters[\\"@album_art\\"].Value = ms.ToArray();\\n                        }\\n                    }\\n", ""], ["                        try\\n                        {\\n                            var blob = ReadField<byte[]>(reader, \\"album_art\\");\\n\\n                            using (var ms = new MemoryStream(blob))\\n                            {\\n                                sd.albumArt = Image.FromStream(ms);\\n                            }\\n                        }\\n                        catch\\n                        {\\n\\n                        }\\n", "                        // Keep albumArt null, including when reading an older cache.\\n"]]}]')
+        def git(*args, cwd=root):
+            return subprocess.check_output(['git', *args], cwd=cwd, text=True).strip()
+        assert git('rev-parse','HEAD') == '1a8a1ad37d95b8f036666ad1d8103b6d452bedf4'
+        assert git('rev-parse','HEAD',cwd=root/'RockSnifferLib') == '25532fee20d7afe79f1672d6600a1cd35e1924d5'
+        assert git('rev-parse','HEAD',cwd=root/'Rocksmith2014PsarcLib') == 'bf741a7a506b72f308df781e4098ba446392511d'
+        assert not git('status','--porcelain')
+        report = []
+        for entry in entries:
+            p = root / entry['path']
+            data = p.read_bytes()
+            bom = data.startswith(b'\xef\xbb\xbf')
+            raw = data.decode('utf-8-sig')
+            crlf = '\r\n' in raw
+            if crlf and '\n' in raw.replace('\r\n',''):
+                raise RuntimeError('Mixed line endings: '+str(p))
+            original = raw.replace('\r\n','\n')
+            digest = lambda s: hashlib.sha256(s.encode('utf-8')).hexdigest()
+            assert digest(original) == entry['before'], str(p)
+            modified = original
+            for old, new in entry['edits']:
+                assert modified.count(old) == 1, str(p)
+                modified = modified.replace(old,new,1)
+            assert digest(modified) == entry['after'], str(p)
+            p.write_bytes((b'\xef\xbb\xbf' if bom else b'') + (modified.replace('\n','\r\n') if crlf else modified).encode('utf-8'))
+            report.append(entry['path']+'\nBefore: '+entry['before']+'\nAfter:  '+entry['after'])
+        expected = sorted(['RSHelpers/PSARCUtil.cs','Cache/SQLiteCache.cs'])
+        assert sorted(git('diff','--name-only',cwd=root/'RockSnifferLib').splitlines()) == expected
+        assert sorted(x.strip() for x in git('status','--porcelain',cwd=root/'RockSnifferLib').splitlines()) == sorted(['M '+p for p in expected])
+        assert not git('status','--porcelain',cwd=root/'Rocksmith2014PsarcLib')
+        assert git('diff','--name-only') == 'RockSnifferLib'
+        assert git('status','--porcelain').lower() == 'm rocksnifferlib'
+        pathlib.Path('diagnostics').mkdir(exist_ok=True)
+        pathlib.Path('diagnostics/source-verification.txt').write_text('\n\n'.join(report)+'\n')
+        pathlib.Path('diagnostics/artwork-only.diff').write_bytes(subprocess.check_output(['git','diff','--no-ext-diff'],cwd=root/'RockSnifferLib'))
+        print('Verified exact source revisions and two-file artwork-only patch.')
+        PYTHON
+        for d in RockSniffer RockSnifferLib Rocksmith2014PsarcLib; do rm -rf "source/$d/bin" "source/$d/obj"; done
+    - name: Build and verify candidate bundle
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd source
+        dotnet --info > ../diagnostics/candidate-dotnet-info.txt
+        test "$(dotnet --version)" = 11.0.100
+        dotnet restore 2>&1 | tee ../diagnostics/candidate-restore.log
+        dotnet build --configuration Release --no-restore 2>&1 | tee ../diagnostics/candidate-build.log
+        dotnet publish RockSniffer -c Release -o ../candidate-publish --runtime win-x64 --framework=net10.0 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true 2>&1 | tee ../diagnostics/candidate-publish.log
+        cd ..
+        python3 verify_bundle.py candidate candidate-publish/RockSniffer.exe candidate-assemblies baseline-assemblies | tee diagnostics/candidate-bundle-verification.txt
+    - name: Verify final source and package for Windows tests
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(git -C source diff --name-only)" = RockSnifferLib
+        test "$(git -C source/RockSnifferLib diff --name-only | sort)" = "$(printf '%s\n' Cache/SQLiteCache.cs RSHelpers/PSARCUtil.cs)"
+        test -z "$(git -C source/Rocksmith2014PsarcLib status --porcelain)"
+        git -C source/RockSnifferLib diff > diagnostics/final-artwork-only.diff
+        mkdir -p incoming/assemblies
+        cp candidate-assemblies/*.dll incoming/assemblies/
+        cp candidate-publish/RockSniffer.exe incoming/
+        sha256sum incoming/RockSniffer.exe incoming/assemblies/{RockSniffer,RockSnifferLib,Rocksmith2014PsarcLib}.dll | tee diagnostics/sha256.txt
+    - uses: actions/upload-artifact@v4
+      with:
+        name: RockSniffer-verified-intermediate
+        path: incoming/
+        if-no-files-found: error
+    - uses: actions/upload-artifact@v4
+      with:
+        name: RockSniffer-verified-build-diagnostics
+        path: diagnostics/
+        if-no-files-found: error
+      if: always()
+  windows-test:
+    runs-on: windows-latest
+    needs: build
+    timeout-minutes: 20
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: RockSniffer-verified-intermediate
+        path: incoming
+    - uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: 10.0.x
+    - name: Prepare SQLite and API contract smoke tests
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p smoke smoke-data diagnostics
+        cat > smoke/Smoke.csproj <<'PROJECT'
+        <Project Sdk="Microsoft.NET.Sdk">
+          <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><RuntimeIdentifier>win-x64</RuntimeIdentifier><SelfContained>false</SelfContained></PropertyGroup>
+          <ItemGroup>
+            <Reference Include="RockSnifferLib"><HintPath>../incoming/assemblies/RockSnifferLib.dll</HintPath></Reference>
+            <Reference Include="Rocksmith2014PsarcLib"><HintPath>../incoming/assemblies/Rocksmith2014PsarcLib.dll</HintPath></Reference>
+            <PackageReference Include="System.Data.SQLite.Core" Version="1.0.119" />
+            <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
+            <PackageReference Include="System.Drawing.Common" Version="10.0.14" />
+            <PackageReference Include="DiscordRichPresence" Version="1.6.1.70" />
+            <PackageReference Include="Pfim" Version="0.11.4" />
+            <PackageReference Include="Portable.BouncyCastle" Version="1.9.0" />
+            <PackageReference Include="System.ComponentModel.Annotations" Version="5.0.0" />
+          </ItemGroup>
+        </Project>
+        PROJECT
+        cat > smoke/Program.cs <<'CSHARP'
+        using System;
+        using System.Collections.Generic;
+        using System.Data.SQLite;
+        using System.Drawing;
+        using System.Drawing.Imaging;
+        using System.IO;
+        using Newtonsoft.Json;
+        using Newtonsoft.Json.Linq;
+        using RockSnifferLib.Cache;
+        using RockSnifferLib.Sniffing;
+        using RockSnifferLib.RSHelpers;
+        using System.Reflection;
+        using System.Security.Cryptography;
+
+        static void Require(bool condition, string message)
+        {
+            if (!condition) throw new Exception(message);
+            Console.WriteLine("PASS: " + message);
+        }
+
+        // Isolated synthetic database: no user data and no game process.
+        var cache = new SQLiteCache();
+        using var artwork = new Bitmap(2, 2);
+        var song = new SongDetails {
+            songID = "test-song", songName = "Test Song", artistName = "Test Artist",
+            albumName = "Test Album", albumYear = 2026, songLength = 42,
+            psarcFileHash = "test-hash", albumArt = artwork,
+            toolkit = new ToolkitDetails { version = "1", author = "test", package_version = "1", comment = "test" },
+            arrangements = new List<ArrangementDetails> { new ArrangementDetails { name = "Lead", arrangementID = "TESTARR", type = "Lead" } },
+            vocals = new List<SongDetails.VocalDetails> { new SongDetails.VocalDetails { Time = 1, Note = 60, Length = 1, Lyric = "test" } }
+        };
+        cache.Add("test.psarc", new Dictionary<string, SongDetails> { [song.songID] = song });
+        Require(cache.Contains("test.psarc", "test-hash"), "Cache lookup by path and hash");
+        Require(!cache.Contains("test.psarc", "different-hash"), "Changed hash misses cache");
+        using var connection = new SQLiteConnection("Data Source=cache.sqlite;");
+        connection.Open();
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT album_art IS NULL FROM songs WHERE songid='test-song'";
+        Require(Convert.ToInt64(cmd.ExecuteScalar()) == 1, "New cache record stores SQL NULL even if artwork supplied");
+        void CheckSong(SongDetails result)
+        {
+            Require(result != null && result.albumArt == null, "Cache returns no artwork");
+            Require(result.songID == song.songID && result.songName == song.songName && result.artistName == song.artistName && result.albumName == song.albumName && result.albumYear == song.albumYear && result.songLength == song.songLength && result.psarcFileHash == song.psarcFileHash, "Song metadata preserved");
+            Require(result.arrangements.Count == 1 && result.arrangements[0].arrangementID == "TESTARR", "Arrangement ID preserved");
+            Require(result.vocals.Count == 1 && result.vocals[0].Lyric == "test", "Lyrics preserved");
+            Require(result.toolkit.author == "test", "Toolkit metadata preserved");
+            var json = JObject.Parse(JsonConvert.SerializeObject(result));
+            Require(json["albumArt"]?.Type == JTokenType.Null, "Artwork API field remains present and null");
+            Require(json["arrangements"]?[0]?["arrangementID"]?.Value<string>() == "TESTARR", "Arrangement JSON preserved");
+        }
+        CheckSong(cache.Get(song.songID));
+        // Simulate an old cache record with a real image blob.
+        using var ms = new MemoryStream();
+        artwork.Save(ms, ImageFormat.Png);
+        cmd.CommandText = "UPDATE songs SET album_art=@art WHERE songid='test-song'";
+        cmd.Parameters.AddWithValue("@art", ms.ToArray());
+        Require(cmd.ExecuteNonQuery() == 1, "Old artwork blob inserted for compatibility test");
+        CheckSong(cache.Get(song.songID));
+        cmd.CommandText = "PRAGMA quick_check";
+        Require((string)cmd.ExecuteScalar() == "ok", "SQLite integrity");
+        Console.WriteLine("Artwork-only cache smoke tests passed.");
+        // Exercise the exact private API response type from the candidate main assembly.
+        var apiAssembly = Assembly.LoadFrom(Path.Combine(AppContext.BaseDirectory, "RockSniffer.dll"));
+        var responseType = apiAssembly.GetType("RockSniffer.Addons.AddonServiceListener+JsonResponse", true);
+        var response = Activator.CreateInstance(responseType, nonPublic: true);
+        responseType.GetField("success").SetValue(response, true);
+        responseType.GetField("currentState").SetValue(response, SnifferState.SONG_PAUSED);
+        responseType.GetField("memoryReadout").SetValue(response, new RSMemoryReadout {
+            mode = RSMode.LEARNASONG, pauseMenuMode = PauseMenuMode.TopOverlay,
+            arrangementID = "TESTARR", songTimer = 42.5f, gameStage = "las_pause"
+        });
+        responseType.GetField("songDetails").SetValue(response, cache.Get(song.songID));
+        var payload = JObject.Parse(JsonConvert.SerializeObject(response));
+        Require(payload["currentState"]?.Type == JTokenType.String && (string)payload["currentState"] == "SONG_PAUSED", "API currentState is a string SONG_PAUSED");
+        Require(payload["memoryReadout"]?["mode"]?.Type == JTokenType.String && (string)payload["memoryReadout"]["mode"] == "LEARNASONG", "API mode is a string LEARNASONG");
+        Require((string)payload["memoryReadout"]?["pauseMenuMode"] == "TopOverlay", "API pause overlay preserved");
+        Require((string)payload["memoryReadout"]?["arrangementID"] == "TESTARR" && (float)payload["memoryReadout"]["songTimer"] == 42.5f, "API arrangement ID and timer preserved");
+        Require(payload["songDetails"]?["albumArt"]?.Type == JTokenType.Null, "Full API response handles null artwork");
+        Console.WriteLine("Candidate library SHA256: " + Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(typeof(SQLiteCache).Assembly.Location))));
+        Console.WriteLine("Candidate main SHA256: " + Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(apiAssembly.Location))));
+
+        CSHARP
+    - name: Run tests using the candidate assemblies
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
+        dotnet build smoke/Smoke.csproj -c Release -o smoke-bin 2>&1 | Tee-Object diagnostics/smoke-build.log
+        # Copy the candidate's extracted DLLs over the smoke dependencies. Use the actual packaged assemblies.
+        Copy-Item incoming/assemblies/*.dll smoke-bin/ -Force
+        $dll = (Resolve-Path smoke-bin/Smoke.dll).Path
+        Push-Location smoke-data
+        dotnet $dll 2>&1 | Tee-Object ../diagnostics/smoke-test.log
+        Pop-Location
+        foreach ($name in @('RockSniffer.dll','RockSnifferLib.dll','Rocksmith2014PsarcLib.dll')) {
+          if ((Get-FileHash "incoming/assemblies/$name").Hash -ne (Get-FileHash "smoke-bin/$name").Hash) { throw "Smoke assembly mismatch: $name" }
+        }
+        Get-FileHash incoming/RockSniffer.exe -Algorithm SHA256 | Format-List | Out-File diagnostics/candidate-sha256.txt
+    - uses: actions/upload-artifact@v4
+      with:
+        name: RockSniffer-0.7.0-verified-artwork-only
+        path: incoming/RockSniffer.exe
+        if-no-files-found: error
+    - uses: actions/upload-artifact@v4
+      with:
+        name: RockSniffer-verified-test-diagnostics
+        path: diagnostics/
+        if-no-files-found: error
+      if: always()
